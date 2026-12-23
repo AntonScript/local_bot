@@ -118,9 +118,7 @@ func (b *Bot) preview(ctx context.Context, t Telegram, id int64, doc Document) {
 		u.SelectedOn = ""
 		u.Topic = 0
 	}
-	for _, n := range next.Admins {
-		next.user(n)
-	}
+	next.ensureAdmins()
 	b.restore.candidate = &next
 	count := 0
 	latest := ""

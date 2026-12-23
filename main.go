@@ -20,6 +20,14 @@ import (
 //go:embed config.example.json
 var restoreDefaults []byte
 
+func restoreOwner() int64 {
+	v := strings.TrimSpace(os.Getenv("RESTORE_USER_ID"))
+	if v == "" {
+		return ownerTelegramID
+	}
+	return num(v)
+}
+
 func main() {
 	if e := run(); e != nil {
 		log.Fatal(e)
@@ -54,7 +62,7 @@ func run() error {
 	}
 	if *source == "" {
 		if !*check {
-			b.restore.owner = num(os.Getenv("RESTORE_USER_ID"))
+			b.restore.owner = restoreOwner()
 			if e := finishRestore(*config, path); e != nil {
 				return e
 			}
@@ -105,8 +113,8 @@ func run() error {
 			u.Form = nil
 		}
 	}
-	for _, n := range b.Admins {
-		b.user(n)
+	if !b.restore.bootstrap {
+		b.ensureAdmins()
 	}
 	if *source != "" {
 		data, e := configJSON(b.Config)

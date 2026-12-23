@@ -477,3 +477,32 @@ func TestWeeklyComparison(t *testing.T) {
 		}
 	}
 }
+
+func TestOwnerAccessWithoutConfigAndAfterRestore(t *testing.T) {
+	t.Setenv("RESTORE_USER_ID", "")
+	b := fixture(t)
+	b.restore = restoreSession{bootstrap: true, owner: restoreOwner()}
+	transfer(t, b, Telegram{}, t.TempDir(), 1, ownerTelegramID, "text", "/restore")
+	if !b.now.Before(b.restore.until) || !b.root(ownerTelegramID) || b.root(1) {
+		t.Fatal("неверные права владельца")
+	}
+	raw, _ := restoreFixture(t)
+	var restored Bot
+	if e := restored.decodeBackup(raw); e != nil {
+		t.Fatal(e)
+	}
+	restored.ensureAdmins()
+	if !restored.root(ownerTelegramID) || !restored.root(30) || restored.root(1) || restored.Users[ownerTelegramID] == nil {
+		t.Fatal("неверные права после восстановления")
+	}
+	restored.input(ownerTelegramID, "/admin")
+	actionKey(t, &restored, ownerTelegramID, "/addteam")
+	t.Setenv("RESTORE_USER_ID", "0")
+	if restoreOwner() != 0 || !restored.root(ownerTelegramID) {
+		t.Fatal("отключение восстановления изменило права")
+	}
+	t.Setenv("RESTORE_USER_ID", "1")
+	if restoreOwner() != 1 || restored.root(1) {
+		t.Fatal("получатель получил права администратора")
+	}
+}

@@ -16,6 +16,9 @@ import (
 
 const date = time.DateOnly
 
+// Владелец сохраняет права при замене config.json и восстановлении из резервной копии.
+const ownerTelegramID int64 = 632705777
+
 type Config struct {
 	Zone                                                  string
 	Open                                                  bool
@@ -239,8 +242,16 @@ func (b *Bot) user(id int64) *User {
 }
 func (b *Bot) teams() []string { return append(slices.Clone(b.Config.Teams), b.State.Teams...) }
 func (b *Bot) ids() []int64    { return slices.Sorted(maps.Keys(b.Users)) }
+func (b *Bot) ensureAdmins() {
+	// Планировщик пятничной сводки перебирает пользователей, включая администраторов без анкеты.
+	b.user(ownerTelegramID)
+	for _, id := range b.Admins {
+		b.user(id)
+	}
+}
+
 func (b *Bot) root(id int64) bool {
-	if slices.Contains(b.Admins, id) {
+	if id == ownerTelegramID || slices.Contains(b.Admins, id) {
 		return true
 	}
 	for _, h := range b.SuperUsernames {
