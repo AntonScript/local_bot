@@ -1,4 +1,4 @@
-package main
+package bot
 
 import (
 	"bytes"
@@ -18,7 +18,7 @@ import (
 func fixture(t *testing.T) *Bot {
 	t.Helper()
 	b := &Bot{State: fresh()}
-	if e := read("config.example.json", &b.Config); e != nil {
+	if e := read("../../config.example.json", &b.Config); e != nil {
 		t.Fatal(e)
 	}
 	loc, e := time.LoadLocation(b.Zone)
