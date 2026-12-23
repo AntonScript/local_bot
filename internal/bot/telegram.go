@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"slices"
@@ -81,8 +82,18 @@ func (b *Bot) acceptUpdate(ctx context.Context, t Telegram, up Update, config, p
 	if m.Text == "" {
 		return nil
 	}
-	if b.restore.bootstrap && strings.TrimSpace(m.Text) != "/restore" {
-		b.say(a.ID, "Для переноса на этот сервер отправьте /restore.")
+	if b.restore.bootstrap {
+		// До восстановления профиль владельца ещё не загружен из копии.
+		b.user(a.ID)
+		command, _, _ := strings.Cut(strings.TrimSpace(m.Text), "@")
+		switch command {
+		case "/restore":
+			b.requestRestore(a.ID)
+		case "/id":
+			b.say(a.ID, idstr(a.ID))
+		default:
+			b.say(a.ID, "Бот запущен. Для переноса данных отправьте /restore, затем прикрепите JSON-бэкап.")
+		}
 		return nil
 	}
 	if b.restoreAllowed(a.ID) {
@@ -199,6 +210,14 @@ func (b *Bot) flush(ctx context.Context, t sender, dir, path string) error {
 		}
 		if ctx.Err() != nil {
 			return nil
+		}
+		if e != nil {
+			var code apiError
+			if errors.As(e, &code) {
+				log.Printf("Не удалось отправить %s: Telegram HTTP %d", j.Kind, code)
+			} else {
+				log.Printf("Не удалось подготовить или отправить %s (%T)", j.Kind, e)
+			}
 		}
 		if e != nil && (j.Kind == "backup" || e != apiError(400) && e != apiError(403)) {
 			delay := time.Minute

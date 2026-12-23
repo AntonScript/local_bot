@@ -24,6 +24,17 @@ func restoreOwner() int64 {
 	return num(v)
 }
 
+// При первом восстановлении в контейнере сохраняем конфигурацию рядом с состоянием.
+func configPath(config, dir string, explicit bool) string {
+	if explicit {
+		return config
+	}
+	if _, err := os.Stat(config); !os.IsNotExist(err) {
+		return config
+	}
+	return filepath.Join(dir, "config.json")
+}
+
 // Run загружает состояние и запускает обработку обновлений Telegram.
 func Run(restoreDefaults []byte) error {
 	config := flag.String("config", "config.json", "настройки")
@@ -31,6 +42,15 @@ func Run(restoreDefaults []byte) error {
 	source := flag.String("import", "", "копия JSON для новой установки")
 	check := flag.Bool("check", false, "проверка без Telegram")
 	flag.Parse()
+	explicitConfig := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "config" {
+			explicitConfig = true
+		}
+	})
+	if *source == "" {
+		*config = configPath(*config, *dir, explicitConfig)
+	}
 	path := filepath.Join(*dir, "state.json")
 	b := Bot{State: fresh()}
 	if flag.NArg() != 0 {
@@ -127,13 +147,20 @@ func Run(restoreDefaults []byte) error {
 	}
 
 	token := strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN"))
+	if token == "" {
+		token = strings.TrimSpace(os.Getenv("BOT_TOKEN"))
+	}
 	if token == "" || strings.ContainsAny(token, "/ \r\n?#") {
 		return errors.New("проверьте TELEGRAM_BOT_TOKEN")
 	}
 	tg := Telegram{&http.Client{Timeout: 35 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, "https://api.telegram.org/bot" + token + "/"}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer cancel()
-	log.Print("Бот запущен")
+	if b.restore.bootstrap {
+		log.Print("Первый запуск. Ожидаю /restore от владельца в личном чате.")
+	}
+	log.Printf("Запускаю опрос Telegram. Каталог данных %s", *dir)
+	connected := false
 	for ctx.Err() == nil {
 		b.now = time.Now().In(loc)
 		if !b.now.Before(b.restore.until) {
@@ -151,16 +178,23 @@ func Run(restoreDefaults []byte) error {
 		var batch []Update
 		e = tg.call(ctx, "getUpdates", map[string]any{"offset": b.Offset, "timeout": 20, "allowed_updates": []string{"message", "callback_query"}}, nil, &batch)
 		if e != nil {
-			if e == apiError(401) || e == apiError(409) {
-				return e
+			switch e {
+			case apiError(401), apiError(404):
+				return fmt.Errorf("проверьте токен Telegram (%w)", e)
+			case apiError(409):
+				return fmt.Errorf("конфликт Telegram, проверьте второй экземпляр бота и webhook (%w)", e)
 			}
 			select {
 			case <-ctx.Done():
 				return nil
 			case <-time.After(5 * time.Second):
-				log.Print("Не удалось получить обновления. Повторяю запрос.")
+				log.Printf("Не удалось получить обновления (%v). Повторяю запрос.", e)
 			}
 			continue
+		}
+		if !connected {
+			log.Print("Опрос Telegram работает")
+			connected = true
 		}
 		for _, up := range batch {
 			b.now = time.Now().In(loc)

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -164,5 +165,103 @@ func TestRecoverInterruptedRestore(t *testing.T) {
 	var restored State
 	if e := read(state, &restored); e != nil || len(restored.Sheets) != 1 {
 		t.Fatal(e)
+	}
+}
+
+func TestDocumentPathAndSafeErrors(t *testing.T) {
+	tg := Telegram{url: "https://example.invalid/botfake/"}
+	for _, path := range []string{"", "/absolute", "documents/../file.json", "documents/file\\name"} {
+		if _, err := tg.fileURL(path); err == nil {
+			t.Fatalf("недопустимый путь %q", path)
+		}
+	}
+	got, err := tg.fileURL("documents/backup (2).json")
+	if err != nil || !strings.HasSuffix(got, "/documents/backup%20%282%29.json") {
+		t.Fatal("неверное кодирование пути")
+	}
+	b := fixture(t)
+	b.restore.owner = 30
+	b.requestRestore(30)
+	failed := Telegram{client: &http.Client{Transport: fakeTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 403, Body: io.NopCloser(strings.NewReader("private"))}, nil
+	})}, url: tg.url}
+	for _, tc := range []struct {
+		tg   Telegram
+		d    Document
+		want string
+	}{
+		{failed, Document{ID: "F", Name: "test.json"}, "getFile вернул HTTP 403"},
+		{failed, Document{ID: "F", Size: maxBackup + 1}, "16 МиБ"},
+		{backupTransport(t, []byte("{")), Document{ID: "F"}, "корректный JSON"},
+		{backupTransport(t, []byte(`{"format":"survey-bot","version":3}`)), Document{ID: "F"}, "таблица"},
+	} {
+		b.preview(context.Background(), tc.tg, 30, tc.d)
+		msg := b.Queue[len(b.Queue)-1].Text
+		if !strings.Contains(msg, tc.want) || strings.Contains(msg, "fake") || strings.Contains(msg, "private") || b.restore.candidate != nil {
+			t.Fatal("ошибка диагностики", tc.want)
+		}
+	}
+}
+
+func TestFirstStartDeliversRestoreHint(t *testing.T) {
+	b := fixture(t)
+	b.State = fresh()
+	b.restore = restoreSession{owner: 30, bootstrap: true}
+	dir := t.TempDir()
+	transfer(t, b, Telegram{}, dir, 1, 1, "text", "/start")
+	if len(b.Queue) != 0 || len(b.Users) != 0 {
+		t.Fatal("доступ до восстановления открыт постороннему")
+	}
+	transfer(t, b, Telegram{}, dir, 2, 30, "text", "/start")
+	path := filepath.Join(dir, "state.json")
+	if err := b.commit(path); err != nil {
+		t.Fatal(err)
+	}
+	var saved State
+	if err := read(path, &saved); err != nil {
+		t.Fatal(err)
+	}
+	b.State = saved
+	sender := &fakeSender{}
+	if err := b.flush(context.Background(), sender, dir, path); err != nil {
+		t.Fatal(err)
+	}
+	if sender.calls != 1 {
+		t.Fatal("ответ на первый /start потерян до отправки")
+	}
+	transfer(t, b, Telegram{}, dir, 3, 30, "text", "/restore")
+	if err := b.flush(context.Background(), sender, dir, path); err != nil {
+		t.Fatal(err)
+	}
+	if sender.calls != 2 || !b.now.Before(b.restore.until) {
+		t.Fatal("не удалось открыть восстановление")
+	}
+}
+
+func TestRestoreUsesWritableDataDirectory(t *testing.T) {
+	dir := t.TempDir()
+	config := filepath.Join(dir, "config.json")
+	data := filepath.Join(dir, "data")
+	path := filepath.Join(data, "state.json")
+	if configPath(config, data, true) != config {
+		t.Fatal("игнорируется явный путь")
+	}
+	b := fixture(t)
+	raw, id := restoreFixture(t)
+	b.restore = restoreSession{bootstrap: true, owner: id}
+	b.requestRestore(id)
+	b.preview(context.Background(), backupTransport(t, raw), id, Document{ID: "F", Name: "backup.json"})
+	if err := b.applyRestore(id, configPath(config, data, false), path); err != nil {
+		t.Fatal(err)
+	}
+	var saved Config
+	if err := read(configPath(config, data, false), &saved); err != nil || saved.BackupUserID != id {
+		t.Fatal("настройки потеряны после рестарта", err)
+	}
+	if err := atomicWrite(config, []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if configPath(config, data, false) != config {
+		t.Fatal("старый конфиг должен сохранять приоритет")
 	}
 }

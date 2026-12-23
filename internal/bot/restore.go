@@ -1,15 +1,16 @@
 package bot
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 )
@@ -29,37 +30,69 @@ type Document struct {
 
 const maxBackup = 16 << 20
 
-var telegramFile = regexp.MustCompile(`^documents/[a-zA-Z0-9._-]+$`)
+// Telegram возвращает относительный путь. Хост и токен берём только из настроенного API.
+func (t Telegram) fileURL(path string) (string, error) {
+	base, err := url.Parse(t.url)
+	if err != nil || base.Scheme != "https" || base.Host == "" || !strings.HasPrefix(base.Path, "/bot") {
+		return "", errors.New("неверный адрес API Telegram")
+	}
+	for _, part := range strings.Split(path, "/") {
+		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, "\\\r\n\x00") {
+			return "", errors.New("Telegram вернул некорректный путь документа")
+		}
+	}
+	base.Path = "/file" + base.Path + path
+	return base.String(), nil
+}
 
 func (t Telegram) download(ctx context.Context, doc Document) ([]byte, error) {
-	if doc.ID == "" || doc.Size < 0 || doc.Size > maxBackup || !strings.HasSuffix(strings.ToLower(doc.Name), ".json") {
-		return nil, errors.New("неверный файл")
+	if doc.ID == "" {
+		return nil, errors.New("отсутствует идентификатор документа")
+	}
+	if doc.Size < 0 || doc.Size > maxBackup {
+		return nil, errors.New("лимит документа 16 МиБ")
+	}
+	if doc.Name != "" && !strings.HasSuffix(strings.ToLower(strings.TrimSpace(doc.Name)), ".json") {
+		return nil, errors.New("прикрепите исходный файл .json как документ")
 	}
 	var file struct {
 		Path string `json:"file_path"`
 	}
 	if e := t.call(ctx, "getFile", map[string]any{"file_id": doc.ID}, nil, &file); e != nil {
+		var code apiError
+		if errors.As(e, &code) {
+			return nil, fmt.Errorf("Telegram getFile вернул HTTP %d", code)
+		}
+		return nil, errors.New("не удалось получить адрес файла через Telegram getFile")
+	}
+	addr, e := t.fileURL(file.Path)
+	if e != nil {
 		return nil, e
 	}
-	if !telegramFile.MatchString(file.Path) || strings.Contains(file.Path, "..") {
-		return nil, errors.New("неверный путь файла")
-	}
-	url := strings.Replace(t.url, "/bot", "/file/bot", 1) + file.Path
-	req, e := http.NewRequestWithContext(ctx, "GET", url, nil)
+	req, e := http.NewRequestWithContext(ctx, "GET", addr, nil)
 	if e != nil {
-		return nil, errors.New("ошибка запроса")
+		return nil, errors.New("ошибка запроса файла")
 	}
 	resp, e := t.client.Do(req)
 	if e != nil {
-		return nil, errors.New("не удалось загрузить файл")
+		return nil, errors.New("ошибка соединения при скачивании документа из Telegram")
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 200 || resp.ContentLength > maxBackup {
-		return nil, errors.New("файл недоступен")
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("скачивание документа из Telegram вернуло HTTP %d", resp.StatusCode)
+	}
+	if resp.ContentLength > maxBackup {
+		return nil, errors.New("лимит документа 16 МиБ")
 	}
 	raw, e := io.ReadAll(io.LimitReader(resp.Body, maxBackup+1))
-	if e != nil || len(raw) > maxBackup || doc.Size > 0 && int64(len(raw)) != doc.Size {
-		return nil, errors.New("неверный размер файла")
+	if e != nil || len(raw) == 0 {
+		return nil, errors.New("не удалось прочитать файл из Telegram")
+	}
+	if len(raw) > maxBackup {
+		return nil, errors.New("лимит документа 16 МиБ")
+	}
+	if doc.Size > 0 && int64(len(raw)) != doc.Size {
+		return nil, errors.New("размер скачанного файла не совпадает с заявленным")
 	}
 	return raw, nil
 }
@@ -78,36 +111,67 @@ func (b *Bot) cancelRestore() {
 	b.restore.until = time.Time{}
 }
 func (b *Bot) preview(ctx context.Context, t Telegram, id int64, doc Document) {
-	if !b.restoreAllowed(id) || !b.now.Before(b.restore.until) {
+	if !b.restoreAllowed(id) {
+		return
+	}
+	b.user(id)
+	if !b.now.Before(b.restore.until) {
+		b.say(id, "Сначала отправьте /restore, затем прикрепите JSON в течение 10 минут.")
 		return
 	}
 	b.restore.candidate = nil
+	reject := func(reason string) {
+		b.say(id, "Копия не принята — "+reason+". Данные не изменены.")
+	}
 	data, e := t.download(ctx, doc)
-	var next Bot
-	if e == nil {
-		var header struct {
-			Format string
-			Tables map[string]json.RawMessage
+	if e != nil {
+		reject(e.Error())
+		return
+	}
+	data = bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
+	var header struct {
+		Format  string
+		Version int
+		Tables  map[string]json.RawMessage
+	}
+	if json.Unmarshal(data, &header) != nil {
+		reject("файл не содержит корректный JSON бэкапа")
+		return
+	}
+	switch header.Format {
+	case "survey-bot":
+		if header.Version != 3 {
+			reject("для импорта нужна версия 3 Java-бота")
+			return
 		}
-		e = json.Unmarshal(data, &header)
-		if header.Format == "survey-bot" {
-			for _, k := range []string{"user_profiles", "sessions", "subscribers", "report_revisions", "time_drafts", "super_bindings", "team_admins", "user_teams", "weekly_reminders", "form_overrides", "configured_levels", "report_edit_grants", "custom_teams"} {
-				v := header.Tables[k]
-				if len(v) == 0 || v[0] != '[' {
-					e = errors.New("неполная копия")
-					break
-				}
+		for _, k := range []string{"user_profiles", "sessions", "subscribers", "report_revisions", "time_drafts", "super_bindings", "team_admins", "user_teams", "weekly_reminders", "form_overrides", "configured_levels", "report_edit_grants", "custom_teams"} {
+			v := header.Tables[k]
+			if len(v) == 0 || v[0] != '[' {
+				reject("отсутствует или повреждена таблица " + k)
+				return
 			}
 		}
+	case "local_bot":
+	default:
+		reject("неизвестный формат копии")
+		return
 	}
-	if e == nil {
-		e = next.decodeBackup(data)
+	var next Bot
+	if e = next.decodeBackup(data); e != nil {
+		var typeError *json.UnmarshalTypeError
+		if errors.As(e, &typeError) {
+			reject("неверный тип поля JSON")
+			return
+		}
+		reject(e.Error())
+		return
 	}
-	if e == nil {
-		_, e = time.LoadLocation(next.Zone)
+	if _, e = time.LoadLocation(next.Zone); e != nil {
+		reject("не удалось определить часовой пояс из копии")
+		return
 	}
-	if e != nil || !next.backupOK(id) {
-		b.say(id, "Копия не принята. Проверьте формат, размер и ID получателя. Текущие данные сохранены.")
+	if !next.backupOK(id) {
+		reject("получатель или привязка имени в копии не совпадает с вашим аккаунтом")
 		return
 	}
 	next.Queue = nil
