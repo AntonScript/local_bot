@@ -21,6 +21,60 @@ func (b *Bot) personal(id int64) bool {
 	u := b.Users[id]
 	return u != nil && b.registered(id) && u.Subscribed && b.working(b.today()) && (!u.Weekly || b.lastWork())
 }
+
+const activityBackup = "activity"
+
+func (b *Bot) activity(id int64) {
+	if b.Open || b.registered(id) || b.manager(id) || slices.Contains(b.Allowed, id) {
+		b.planBackup(true)
+	}
+}
+
+// Для всех чатов нужна одна актуальная копия. Срок хранится в очереди вместе
+// с изменениями пользователя и позицией Telegram, в том числе при перезапуске.
+func (b *Bot) planBackup(activity bool) {
+	id := b.BackupUserID
+	if b.restore.bootstrap || !b.backupOK(id) {
+		return
+	}
+	var due int64
+	if activity {
+		deadline := b.now.Add(5 * time.Minute)
+		due = deadline.Unix()
+		if deadline.Nanosecond() != 0 {
+			due++
+		}
+	}
+	for i := range b.Queue {
+		j := &b.Queue[i]
+		if j.Kind != "backup" || j.ID != id || (j.Arg != activityBackup && j.Day != b.today()) {
+			continue
+		}
+		if activity {
+			j.Arg = activityBackup
+			j.Retry = max(j.Retry, due)
+			b.dirty = true
+		}
+		return
+	}
+	job := Job{ID: id, Kind: "backup", Retry: due}
+	if activity {
+		job.Arg = activityBackup
+	}
+	b.enqueue(job)
+}
+
+// Не задерживаем готовый бэкап на полный цикл long polling.
+func (b *Bot) pollTimeout(now time.Time) int64 {
+	timeout := int64(20)
+	for _, j := range b.Queue {
+		if j.Kind == "backup" && j.Retry > 0 {
+			timeout = min(timeout, max(1, j.Retry-now.Unix()))
+		}
+	}
+	return timeout
+}
+
 func (b *Bot) schedule() {
 	d := b.today()
 	if b.AutoFrom != "" && d > b.AutoFrom && b.run("auto", "00:00") {
@@ -31,7 +85,7 @@ func (b *Bot) schedule() {
 		}
 	}
 	if b.backupOK(b.BackupUserID) && b.run("backup", b.Backup) {
-		b.enqueue(Job{ID: b.BackupUserID, Kind: "backup"})
+		b.planBackup(false)
 	}
 	if b.now.Weekday() == time.Friday && b.run("weekly", b.Weekly) {
 		for _, id := range b.ids() {
@@ -113,7 +167,7 @@ func (b *Bot) prepare(j Job, dir string) (Delivery, error) {
 			return out, atomicWrite(filepath.Join(dir, "archive", j.Day, idstr(id)+".csv"), p)
 		}
 	case "backup":
-		if j.Day != b.today() || !b.backupOK(id) {
+		if !b.backupOK(id) || (j.Arg != activityBackup && j.Day != b.today()) {
 			return out, nil
 		}
 		state := b.State
@@ -128,6 +182,9 @@ func (b *Bot) prepare(j Job, dir string) (Delivery, error) {
 		}
 		out.Data = data
 		out.File = "survey-backup-" + j.Day + ".json"
+		if j.Arg == activityBackup {
+			out.File = "survey-backup-" + b.now.Format("2006-01-02-150405") + ".json"
+		}
 	case "start", "debt", "reminder":
 		if j.Day != b.today() || !b.personal(id) {
 			return out, nil

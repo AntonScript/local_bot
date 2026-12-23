@@ -176,7 +176,7 @@ func Run(restoreDefaults []byte) error {
 			return e
 		}
 		var batch []Update
-		e = tg.call(ctx, "getUpdates", map[string]any{"offset": b.Offset, "timeout": 20, "allowed_updates": []string{"message", "callback_query"}}, nil, &batch)
+		e = tg.call(ctx, "getUpdates", map[string]any{"offset": b.Offset, "timeout": b.pollTimeout(time.Now()), "allowed_updates": []string{"message", "callback_query"}}, nil, &batch)
 		if e != nil {
 			switch e {
 			case apiError(401), apiError(404):

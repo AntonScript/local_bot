@@ -65,9 +65,14 @@ func (b *Bot) callback(id int64, data string) {
 		return
 	}
 	cmd, arg, _ := strings.Cut(act, " ")
-	switch cmd {
-	case "value", "time", "answer":
+	if cmd == "value" || cmd == "time" || cmd == "answer" {
 		b.input(id, arg)
+		return
+	}
+	if cmd != "cancelRestore" {
+		b.activity(id)
+	}
+	switch cmd {
 	case "weekly":
 		if b.registered(id) {
 			u.Weekly = arg == "on"
@@ -206,6 +211,11 @@ func (b *Bot) input(id int64, v string) {
 	if v == "" {
 		return
 	}
+	cmd, arg, _ := strings.Cut(v, " ")
+	cmd, _, _ = strings.Cut(cmd, "@")
+	if cmd != "/restore" {
+		b.activity(id)
+	}
 	if !strings.HasPrefix(v, "/") && v != "☰ Меню" {
 		switch u.Step {
 		case "name":
@@ -251,8 +261,6 @@ func (b *Bot) input(id int64, v string) {
 		}
 		return
 	}
-	cmd, arg, _ := strings.Cut(v, " ")
-	cmd, _, _ = strings.Cut(cmd, "@")
 	arg = strings.TrimSpace(arg)
 	if cmd != "/back" {
 		u.Step = ""
