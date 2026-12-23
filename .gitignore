@@ -1,0 +1,7 @@
+/local_bot
+/data/
+/.env
+/config.json
+*.tmp
+
+/.migration-*/

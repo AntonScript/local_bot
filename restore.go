@@ -1,0 +1,205 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// Доступ задаётся только на сервере. Содержимое файла не даёт прав на восстановление.
+type restoreSession struct {
+	bootstrap bool
+	owner     int64
+	until     time.Time
+	candidate *Bot
+}
+type Document struct {
+	ID   string `json:"file_id"`
+	Name string `json:"file_name"`
+	Size int64  `json:"file_size"`
+}
+
+const maxBackup = 16 << 20
+
+var telegramFile = regexp.MustCompile(`^documents/[a-zA-Z0-9._-]+$`)
+
+func (t Telegram) download(ctx context.Context, doc Document) ([]byte, error) {
+	if doc.ID == "" || doc.Size < 0 || doc.Size > maxBackup || !strings.HasSuffix(strings.ToLower(doc.Name), ".json") {
+		return nil, errors.New("неверный файл")
+	}
+	var file struct {
+		Path string `json:"file_path"`
+	}
+	if e := t.call(ctx, "getFile", map[string]any{"file_id": doc.ID}, nil, &file); e != nil {
+		return nil, e
+	}
+	if !telegramFile.MatchString(file.Path) || strings.Contains(file.Path, "..") {
+		return nil, errors.New("неверный путь файла")
+	}
+	url := strings.Replace(t.url, "/bot", "/file/bot", 1) + file.Path
+	req, e := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if e != nil {
+		return nil, errors.New("ошибка запроса")
+	}
+	resp, e := t.client.Do(req)
+	if e != nil {
+		return nil, errors.New("не удалось загрузить файл")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 || resp.ContentLength > maxBackup {
+		return nil, errors.New("файл недоступен")
+	}
+	raw, e := io.ReadAll(io.LimitReader(resp.Body, maxBackup+1))
+	if e != nil || len(raw) > maxBackup || doc.Size > 0 && int64(len(raw)) != doc.Size {
+		return nil, errors.New("неверный размер файла")
+	}
+	return raw, nil
+}
+func (b *Bot) restoreAllowed(id int64) bool { return id > 0 && id == b.restore.owner }
+func (b *Bot) requestRestore(id int64) {
+	if !b.restoreAllowed(id) {
+		b.denied(id)
+		return
+	}
+	b.restore.candidate = nil
+	b.restore.until = b.now.Add(10 * time.Minute)
+	b.panel(id, "Пришлите JSON-бэкап документом до 16 МиБ в течение 10 минут. Загружайте только собственную копию. Сначала покажу состав данных.", Button{"Отмена", "cancelRestore"})
+}
+func (b *Bot) cancelRestore() {
+	b.restore.candidate = nil
+	b.restore.until = time.Time{}
+}
+func (b *Bot) preview(ctx context.Context, t Telegram, id int64, doc Document) {
+	if !b.restoreAllowed(id) || !b.now.Before(b.restore.until) {
+		return
+	}
+	b.restore.candidate = nil
+	data, e := t.download(ctx, doc)
+	var next Bot
+	if e == nil {
+		var header struct {
+			Format string
+			Tables map[string]json.RawMessage
+		}
+		e = json.Unmarshal(data, &header)
+		if header.Format == "survey-bot" {
+			for _, k := range []string{"user_profiles", "sessions", "subscribers", "report_revisions", "time_drafts", "super_bindings", "team_admins", "user_teams", "weekly_reminders", "form_overrides", "configured_levels", "report_edit_grants", "custom_teams"} {
+				v := header.Tables[k]
+				if len(v) == 0 || v[0] != '[' {
+					e = errors.New("неполная копия")
+					break
+				}
+			}
+		}
+	}
+	if e == nil {
+		e = next.decodeBackup(data)
+	}
+	if e == nil {
+		_, e = time.LoadLocation(next.Zone)
+	}
+	if e != nil || !next.backupOK(id) {
+		b.say(id, "Копия не принята. Проверьте формат, размер и ID получателя. Текущие данные сохранены.")
+		return
+	}
+	next.Queue = nil
+	for _, u := range next.Users {
+		u.Buttons = nil
+		u.Pending = ""
+		u.Step = ""
+		u.SelectedOn = ""
+		u.Topic = 0
+	}
+	for _, n := range next.Admins {
+		next.user(n)
+	}
+	b.restore.candidate = &next
+	count := 0
+	latest := ""
+	for _, s := range next.Sheets {
+		if s.done() {
+			count++
+		}
+		if s.Day > latest {
+			latest = s.Day
+		}
+	}
+	b.panel(id, fmt.Sprintf("В копии профилей %d, анкет %d, отправлено %d. Последняя дата анкет — %s.\n\nЗаменить текущие настройки, права, профили и %d анкет? Очередь сообщений будет сброшена. Сохраню предыдущую версию на сервере.", len(next.Users), len(next.Sheets), count, latest, len(b.Sheets)), Button{"Восстановить из копии", "applyRestore"}, Button{"Отмена", "cancelRestore"})
+}
+
+type restoreImage struct {
+	Format string
+	Config Config
+	State  State
+}
+
+func (b *Bot) applyRestore(id int64, config, path string) error {
+	next := b.restore.candidate
+	if !b.restoreAllowed(id) || next == nil || !b.now.Before(b.restore.until) || !next.backupOK(id) {
+		b.say(id, "Запрос устарел. Используйте /restore.")
+		return nil
+	}
+	dir := filepath.Dir(path)
+	backup, e := json.Marshal(restoreImage{"local_bot", b.Config, b.State})
+	if e != nil {
+		return e
+	}
+	name := fmt.Sprintf("before-restore-%d-%d.json", b.now.UnixNano(), b.Offset)
+	if e = atomicWrite(filepath.Join(dir, name), backup); e != nil {
+		return e
+	}
+	next.Offset = b.Offset
+	loc, e := time.LoadLocation(next.Zone)
+	if e != nil {
+		return e
+	}
+	next.now = b.now.In(loc)
+	next.restore.owner = b.restore.owner
+	next.say(id, "Восстановление завершено. Проверить данные — /menu. Предыдущая версия сохранена в "+name)
+	pending, e := json.Marshal(restoreImage{"local_bot", next.Config, next.State})
+	if e != nil {
+		return e
+	}
+	if e = atomicWrite(filepath.Join(dir, "restore.pending"), pending); e != nil {
+		return e
+	}
+	if e = finishRestore(config, path); e != nil {
+		return e
+	}
+	*b = *next
+	return nil
+}
+
+// После сбоя между двумя переименованиями завершаем ту же операцию до начала опроса Telegram.
+func finishRestore(config, path string) error {
+	file := filepath.Join(filepath.Dir(path), "restore.pending")
+	var img restoreImage
+	if e := read(file, &img); os.IsNotExist(e) {
+		return nil
+	} else if e != nil {
+		return e
+	}
+	b := Bot{Config: img.Config, State: img.State, dirty: true}
+	if e := b.check(); e != nil {
+		return e
+	}
+	data, e := configJSON(b.Config)
+	if e != nil {
+		return e
+	}
+	if e = atomicWrite(config, data); e != nil {
+		return e
+	}
+	if e = b.commit(path); e != nil {
+		return e
+	}
+	return os.Remove(file)
+}

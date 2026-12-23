@@ -1,0 +1,17 @@
+[Unit]
+Description=Учёт рабочего времени в Telegram
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/git/local/local_bot
+EnvironmentFile=%h/git/local/local_bot/.env
+ExecStart=%h/git/local/local_bot/local_bot
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target
